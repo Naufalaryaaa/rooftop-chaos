@@ -164,6 +164,25 @@ export class SoundEngine {
     thud.start(t);
     thud.stop(t + (heavy ? 0.19 : 0.12));
 
+    // Comedic human "OOF!" breathy chest-hit vocal drop
+    const oof = this.ctx.createOscillator();
+    const oofFilter = this.ctx.createBiquadFilter();
+    const oofGain = this.ctx.createGain();
+    oof.type = 'sawtooth';
+    oof.frequency.setValueAtTime(heavy || causedKO ? 168 : 210, t + 0.015);
+    oof.frequency.exponentialRampToValueAtTime(heavy || causedKO ? 72 : 118, t + (heavy ? 0.18 : 0.11));
+    oofFilter.type = 'bandpass';
+    oofFilter.frequency.setValueAtTime(520, t);
+    oofFilter.Q.value = 2.4;
+    oofGain.gain.setValueAtTime(0.001, t + 0.01);
+    oofGain.gain.linearRampToValueAtTime(heavy || causedKO ? 0.2 : 0.12, t + 0.03);
+    oofGain.gain.exponentialRampToValueAtTime(0.001, t + (heavy ? 0.19 : 0.12));
+    oof.connect(oofFilter);
+    oofFilter.connect(oofGain);
+    oofGain.connect(this.masterGain);
+    oof.start(t + 0.01);
+    oof.stop(t + (heavy ? 0.2 : 0.13));
+
     // Comedic dizzy KO bell-wobble (only on full knockdown!)
     if (causedKO) {
       const bell = this.ctx.createOscillator();
@@ -458,6 +477,193 @@ export class SoundEngine {
       osc.start(t + hit.offset);
       osc.stop(t + hit.offset + hit.dur + 0.02);
     });
+  }
+
+  public playGuardBlock(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(240, t);
+    osc.frequency.exponentialRampToValueAtTime(95, t + 0.085);
+    g.gain.setValueAtTime(0.32, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.11);
+  }
+
+  public playParry(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const t = this.ctx.currentTime;
+    // Crisp Japanese blade/bell golden parry ring!
+    [987.77, 1479.98, 2217.46].forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = idx === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, t + idx * 0.015);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.04, t + 0.28);
+      g.gain.setValueAtTime(0.001, t + idx * 0.015);
+      g.gain.linearRampToValueAtTime(idx === 0 ? 0.28 : 0.16, t + idx * 0.015 + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.34);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t + idx * 0.015);
+      osc.stop(t + 0.36);
+    });
+  }
+
+  public playShikoStomp(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const t = this.ctx.currentTime;
+    // Massive Yokozuna seismic earthquake sub-bass + concrete roar!
+    const sub = this.ctx.createOscillator();
+    const subG = this.ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(135, t);
+    sub.frequency.exponentialRampToValueAtTime(28, t + 0.48);
+    subG.gain.setValueAtTime(0.68, t);
+    subG.gain.exponentialRampToValueAtTime(0.001, t + 0.52);
+    sub.connect(subG);
+    subG.connect(this.masterGain);
+    sub.start(t);
+    sub.stop(t + 0.54);
+
+    if (this.noiseBuffer) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(540, t);
+      filter.frequency.exponentialRampToValueAtTime(85, t + 0.38);
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.48, t);
+      ng.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+      src.connect(filter);
+      filter.connect(ng);
+      ng.connect(this.masterGain);
+      src.start(t);
+      src.stop(t + 0.42);
+    }
+
+    // Heroic brassy taiko chime overtone
+    const horn = this.ctx.createOscillator();
+    const hg = this.ctx.createGain();
+    horn.type = 'sawtooth';
+    horn.frequency.setValueAtTime(220, t + 0.02);
+    horn.frequency.exponentialRampToValueAtTime(330, t + 0.22);
+    const hf = this.ctx.createBiquadFilter();
+    hf.type = 'lowpass';
+    hf.frequency.value = 900;
+    hg.gain.setValueAtTime(0.16, t + 0.02);
+    hg.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+    horn.connect(hf);
+    hf.connect(hg);
+    hg.connect(this.masterGain);
+    horn.start(t + 0.02);
+    horn.stop(t + 0.34);
+  }
+
+  public playPowerUp(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const t = this.ctx.currentTime;
+    const notes = [587.33, 739.99, 880, 1174.66];
+    notes.forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      const start = t + idx * 0.055;
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, start);
+      g.gain.setValueAtTime(0.001, start);
+      g.gain.linearRampToValueAtTime(0.22, start + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, start + 0.22);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(start);
+      osc.stop(start + 0.24);
+    });
+  }
+
+  public playExplosion(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const t = this.ctx.currentTime;
+    const boom = this.ctx.createOscillator();
+    const bg = this.ctx.createGain();
+    boom.type = 'sine';
+    boom.frequency.setValueAtTime(160, t);
+    boom.frequency.exponentialRampToValueAtTime(32, t + 0.36);
+    bg.gain.setValueAtTime(0.62, t);
+    bg.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+    boom.connect(bg);
+    bg.connect(this.masterGain);
+    boom.start(t);
+    boom.stop(t + 0.42);
+
+    if (this.noiseBuffer) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(480, t);
+      filter.frequency.exponentialRampToValueAtTime(110, t + 0.32);
+      filter.Q.value = 0.7;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.45, t);
+      ng.gain.exponentialRampToValueAtTime(0.001, t + 0.34);
+      src.connect(filter);
+      filter.connect(ng);
+      ng.connect(this.masterGain);
+      src.start(t);
+      src.stop(t + 0.35);
+    }
+  }
+
+  public playWindGust(): void {
+    if (this.muted || !this.ctx || !this.masterGain || !this.noiseBuffer) return;
+    const t = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.value = 3.2;
+    filter.frequency.setValueAtTime(280, t);
+    filter.frequency.exponentialRampToValueAtTime(780, t + 0.45);
+    filter.frequency.exponentialRampToValueAtTime(320, t + 1.15);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(0.24, t + 0.25);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 1.2);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(this.masterGain);
+    src.start(t);
+    src.stop(t + 1.25);
+  }
+
+  public playCountdownTick(isGo: boolean): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    if (isGo) {
+      this.playTaikoStart();
+      return;
+    }
+    const t = this.ctx.currentTime;
+    // Crisp Japanese Sumo Hyoshigi wooden clapper tick!
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(1120, t);
+    osc.frequency.exponentialRampToValueAtTime(680, t + 0.055);
+    g.gain.setValueAtTime(0.24, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.08);
   }
 
   public playVictory(): void {

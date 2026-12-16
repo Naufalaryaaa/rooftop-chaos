@@ -4,11 +4,10 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { clampBodyVelocities, makeCollisionGroups } from '../physics/pdController';
-import type { TileState } from '../types';
+import type { PowerUpType, TileState } from '../types';
 import {
   createApartmentFacadeTexture,
   createSumoDohyoDecalTexture,
-  getBlobShadowTexture,
 } from './ProceduralTextures';
 
 export const TILE_COLLISION_GROUP = makeCollisionGroups(0x0001, 0xffff);
@@ -20,11 +19,32 @@ export const ROOF_HALF_D = 8.0; // Z: [-8, +8] (16m deep)
 interface RooftopProp {
   body: RAPIER.RigidBody;
   mesh: THREE.Group;
-  shadow: THREE.Mesh;
+}
+
+export interface ArenaPowerUp {
+  id: number;
+  type: PowerUpType;
+  x: number;
+  z: number;
+  age: number;
+  life: number;
+  mesh: THREE.Group;
+  beam: THREE.Mesh;
+}
+
+interface ChaosBarrel {
+  body: RAPIER.RigidBody;
+  mesh: THREE.Group;
+  bodyMat: THREE.MeshStandardMaterial;
+  fuseTimer: number;
+  maxFuse: number;
+  exploded: boolean;
 }
 
 export interface EnvironmentHandle {
   update(dt: number): void;
+  setSuddenDeath(active: boolean): void;
+  setWind(wx: number, wz: number): void;
   dispose(): void;
 }
 
@@ -86,8 +106,8 @@ export function createEnvironment(
   const sun = new THREE.DirectionalLight('#fff0cf', 2.55);
   sun.position.set(17, 23, 15);
   sun.castShadow = true;
-  sun.shadow.mapSize.set(768, 768);
-  sun.shadow.radius = 2.2;
+  sun.shadow.mapSize.set(1024, 1024);
+  sun.shadow.radius = 2.0;
   sun.shadow.camera.near = 6;
   sun.shadow.camera.far = 62;
   sun.shadow.camera.left = -13.5;
@@ -246,7 +266,46 @@ export function createEnvironment(
     clouds.push({ group: m, speed: 0.45 + (i % 3) * 0.2, baseZ: z });
   }
 
+  // Pre-allocated 3D rooftop wind-gust streaks (shown during ANGIN TOPAN chaos event!)
+  const windGeo = track(new THREE.BoxGeometry(0.055, 0.03, 2.3));
+  const windMat = track(
+    new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    }),
+  );
+  const windStreaks: Array<{ mesh: THREE.Mesh; speed: number }> = [];
+  for (let i = 0; i < 18; i++) {
+    const mesh = new THREE.Mesh(windGeo, windMat);
+    mesh.position.set(
+      (Math.random() - 0.5) * 20,
+      0.55 + Math.random() * 2.8,
+      (Math.random() - 0.5) * 16,
+    );
+    mesh.visible = false;
+    scene.add(mesh);
+    windStreaks.push({ mesh, speed: 15 + Math.random() * 10 });
+  }
+
+  let windX = 0;
+  let windZ = 0;
+  let suddenDeathTarget = 0;
+  let suddenDeathBlend = 0;
+  const normalFogColor = new THREE.Color('#e6c2a5');
+  const suddenFogColor = new THREE.Color('#e07b5a');
+  const normalSunColor = new THREE.Color('#fff0cf');
+  const suddenSunColor = new THREE.Color('#ff9d6e');
+
   return {
+    setSuddenDeath(active: boolean) {
+      suddenDeathTarget = active ? 1 : 0;
+    },
+    setWind(wx: number, wz: number) {
+      windX = wx;
+      windZ = wz;
+    },
     update(dt: number) {
       for (const c of clouds) {
         c.group.position.x += c.speed * dt;
@@ -255,10 +314,50 @@ export function createEnvironment(
           c.group.position.z = c.baseZ;
         }
       }
+
+      if (Math.abs(suddenDeathTarget - suddenDeathBlend) > 0.002) {
+        suddenDeathBlend += (suddenDeathTarget - suddenDeathBlend) * Math.min(1, dt * 2.4);
+        if (scene.fog instanceof THREE.Fog) {
+          scene.fog.color.lerpColors(normalFogColor, suddenFogColor, suddenDeathBlend);
+        }
+        sun.color.lerpColors(normalSunColor, suddenSunColor, suddenDeathBlend);
+        sun.intensity = 2.55 + suddenDeathBlend * 0.35;
+      }
+
+      const windMag = Math.hypot(windX, windZ);
+      const showWind = windMag > 0.25;
+      if (showWind) {
+        const nx = windX / windMag;
+        const nz = windZ / windMag;
+        const yaw = Math.atan2(nx, nz);
+        for (const ws of windStreaks) {
+          ws.mesh.visible = true;
+          ws.mesh.rotation.y = yaw;
+          ws.mesh.position.x += nx * ws.speed * dt;
+          ws.mesh.position.z += nz * ws.speed * dt;
+          if (
+            ws.mesh.position.x > 12 ||
+            ws.mesh.position.x < -12 ||
+            ws.mesh.position.z > 10 ||
+            ws.mesh.position.z < -10
+          ) {
+            ws.mesh.position.set(
+              (Math.random() - 0.5) * 18 - nx * 8,
+              0.45 + Math.random() * 2.7,
+              (Math.random() - 0.5) * 14 - nz * 6,
+            );
+          }
+        }
+      } else {
+        for (const ws of windStreaks) {
+          if (ws.mesh.visible) ws.mesh.visible = false;
+        }
+      }
     },
     dispose() {
       scene.remove(sunDisc, hemi, sun, rim, cityGroup);
       for (const c of clouds) scene.remove(c.group);
+      for (const ws of windStreaks) scene.remove(ws.mesh);
       for (const d of disposables) d.dispose();
     },
   };
@@ -274,7 +373,10 @@ export function createEnvironment(
 export class Arena {
   private readonly group = new THREE.Group();
   private readonly props: RooftopProp[] = [];
+  private readonly powerUps: ArenaPowerUp[] = [];
+  private readonly barrels: ChaosBarrel[] = [];
   private readonly ownedDisposables: Array<{ dispose(): void }> = [];
+  private nextPowerUpId = 1;
 
   private readonly scene: THREE.Scene;
   private readonly world: RAPIER.World;
@@ -395,17 +497,7 @@ export class Arena {
   }
 
   private spawnKickableProps(): void {
-    const shadowGeo = this.track(new THREE.PlaneGeometry(0.9, 0.9));
-    const shadowMat = this.track(
-      new THREE.MeshBasicMaterial({
-        map: getBlobShadowTexture(),
-        transparent: true,
-        depthWrite: false,
-        opacity: 0.48,
-      }),
-    );
-
-    // 1. Kickable orange rooftop safety cone
+    // 1. Kickable orange rooftop safety cone (uses real directional sun shadow, no fake blob circle!)
     const coneBody = this.world.createRigidBody(
       RAPIER.RigidBodyDesc.dynamic()
         .setTranslation(-4.6, 0.42, 4.4)
@@ -435,12 +527,7 @@ export class Arena {
     coneGroup.add(base, spire, stripe);
     coneGroup.position.set(-4.6, 0.42, 4.4);
     this.group.add(coneGroup);
-
-    const coneShadow = new THREE.Mesh(shadowGeo, shadowMat);
-    coneShadow.rotation.x = -Math.PI * 0.5;
-    coneShadow.position.set(-4.6, 0.018, 4.4);
-    this.group.add(coneShadow);
-    this.props.push({ body: coneBody, mesh: coneGroup, shadow: coneShadow });
+    this.props.push({ body: coneBody, mesh: coneGroup });
 
     // 2. Kickable blue plastic crate
     const crateBody = this.world.createRigidBody(
@@ -469,31 +556,272 @@ export class Arena {
     crateGroup.add(crateMesh);
     crateGroup.position.set(5.2, 0.35, 3.6);
     this.group.add(crateGroup);
-
-    const crateShadow = new THREE.Mesh(shadowGeo, shadowMat);
-    crateShadow.rotation.x = -Math.PI * 0.5;
-    crateShadow.position.set(5.2, 0.018, 3.6);
-    this.group.add(crateShadow);
-    this.props.push({ body: crateBody, mesh: crateGroup, shadow: crateShadow });
+    this.props.push({ body: crateBody, mesh: crateGroup });
   }
 
-  public update(_dt: number, _elapsedRoundTime: number): void {
+  public spawnPowerUp(type: PowerUpType, x: number, z: number): void {
+    const itemGroup = new THREE.Group();
+    let beamColor = 0xfacc15;
+
+    if (type === 'giant') {
+      // Giant Japanese Onigiri (rice ball + dark nori wrap!)
+      beamColor = 0xfef08a;
+      const riceMat = this.track(
+        new THREE.MeshStandardMaterial({
+          color: 0xfffdf5,
+          emissive: 0xfde68a,
+          emissiveIntensity: 0.28,
+          roughness: 0.45,
+        }),
+      );
+      const noriMat = this.track(
+        new THREE.MeshStandardMaterial({ color: 0x16241a, roughness: 0.6 }),
+      );
+      const rice = new THREE.Mesh(this.track(new THREE.ConeGeometry(0.42, 0.58, 3)), riceMat);
+      rice.scale.set(1.1, 1.0, 0.72);
+      rice.castShadow = true;
+      const nori = new THREE.Mesh(this.track(new THREE.BoxGeometry(0.32, 0.26, 0.38)), noriMat);
+      nori.position.y = -0.15;
+      itemGroup.add(rice, nori);
+    } else if (type === 'spicy') {
+      // Blazing Red Wasabi Chili!
+      beamColor = 0xf97316;
+      const chiliMat = this.track(
+        new THREE.MeshStandardMaterial({
+          color: 0xef4444,
+          emissive: 0xf97316,
+          emissiveIntensity: 0.65,
+          roughness: 0.25,
+        }),
+      );
+      const stemMat = this.track(new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.4 }));
+      const body = new THREE.Mesh(this.track(new THREE.ConeGeometry(0.22, 0.72, 10)), chiliMat);
+      body.rotation.z = Math.PI + 0.35;
+      body.castShadow = true;
+      const stem = new THREE.Mesh(this.track(new THREE.CylinderGeometry(0.04, 0.05, 0.22, 8)), stemMat);
+      stem.position.set(-0.14, 0.36, 0);
+      stem.rotation.z = 0.4;
+      itemGroup.add(body, stem);
+    } else if (type === 'rage') {
+      // Golden Taiko Lightning Orb!
+      beamColor = 0xfacc15;
+      const orbMat = this.track(
+        new THREE.MeshStandardMaterial({
+          color: 0xfde047,
+          emissive: 0xf59e0b,
+          emissiveIntensity: 0.95,
+          roughness: 0.18,
+          metalness: 0.35,
+        }),
+      );
+      const orb = new THREE.Mesh(this.track(new THREE.OctahedronGeometry(0.36, 0)), orbMat);
+      orb.castShadow = true;
+      itemGroup.add(orb);
+    } else {
+      // Iron Belly Shield Crystal!
+      beamColor = 0x38bdf8;
+      const shieldMat = this.track(
+        new THREE.MeshStandardMaterial({
+          color: 0x93c5fd,
+          emissive: 0x0284c7,
+          emissiveIntensity: 0.55,
+          roughness: 0.16,
+          metalness: 0.78,
+        }),
+      );
+      const shield = new THREE.Mesh(this.track(new THREE.DodecahedronGeometry(0.34, 0)), shieldMat);
+      shield.castShadow = true;
+      itemGroup.add(shield);
+    }
+
+    itemGroup.position.set(x, 6.5, z);
+    this.group.add(itemGroup);
+
+    // Tall vertical beacon light pillar (NO flat ground circle!)
+    const beamMat = this.track(
+      new THREE.MeshBasicMaterial({
+        color: beamColor,
+        transparent: true,
+        opacity: 0.32,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    const beam = new THREE.Mesh(this.track(new THREE.CylinderGeometry(0.28, 0.34, 7.5, 12, 1, true)), beamMat);
+    beam.position.set(x, 3.75, z);
+    this.group.add(beam);
+
+    this.powerUps.push({
+      id: this.nextPowerUpId++,
+      type,
+      x,
+      z,
+      age: 0,
+      life: 16.0,
+      mesh: itemGroup,
+      beam,
+    });
+  }
+
+  public getActivePowerUps(): ReadonlyArray<ArenaPowerUp> {
+    return this.powerUps;
+  }
+
+  public consumePowerUp(id: number): ArenaPowerUp | null {
+    const idx = this.powerUps.findIndex((p) => p.id === id);
+    if (idx < 0) return null;
+    const item = this.powerUps[idx];
+    this.powerUps.splice(idx, 1);
+    this.group.remove(item.mesh, item.beam);
+    return item;
+  }
+
+  public spawnChaosBarrel(x: number, z: number): void {
+    const body = this.world.createRigidBody(
+      RAPIER.RigidBodyDesc.dynamic()
+        .setTranslation(x, 7.2, z)
+        .setLinearDamping(0.32)
+        .setAngularDamping(0.65)
+        .setCcdEnabled(true),
+    );
+    this.world.createCollider(
+      RAPIER.ColliderDesc.cylinder(0.42, 0.32)
+        .setMass(0.85)
+        .setFriction(0.45)
+        .setRestitution(0.28)
+        .setCollisionGroups(PROP_COLLISION_GROUP),
+      body,
+    );
+
+    const mesh = new THREE.Group();
+    const bodyMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0xdc2626,
+        emissive: 0x7f1d1d,
+        emissiveIntensity: 0.35,
+        roughness: 0.36,
+        metalness: 0.25,
+      }),
+    );
+    const bandMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0xfacc15,
+        roughness: 0.4,
+        metalness: 0.2,
+      }),
+    );
+    const cyl = new THREE.Mesh(this.track(new THREE.CylinderGeometry(0.32, 0.32, 0.84, 14)), bodyMat);
+    cyl.castShadow = true;
+    const bandTop = new THREE.Mesh(this.track(new THREE.CylinderGeometry(0.335, 0.335, 0.11, 14)), bandMat);
+    bandTop.position.y = 0.22;
+    const bandBot = new THREE.Mesh(this.track(new THREE.CylinderGeometry(0.335, 0.335, 0.11, 14)), bandMat);
+    bandBot.position.y = -0.22;
+    mesh.add(cyl, bandTop, bandBot);
+    mesh.position.set(x, 7.2, z);
+    this.group.add(mesh);
+
+    this.barrels.push({
+      body,
+      mesh,
+      bodyMat,
+      fuseTimer: 5.8,
+      maxFuse: 5.8,
+      exploded: false,
+    });
+  }
+
+  /** Lets fighters smack/dash the explosive barrel toward opponents! */
+  public knockNearbyBarrels(x: number, y: number, z: number, dirX: number, dirZ: number, force: number): boolean {
+    let hitAny = false;
+    for (const b of this.barrels) {
+      if (b.exploded) continue;
+      const bp = b.body.translation();
+      const d = Math.hypot(bp.x - x, bp.y - y, bp.z - z);
+      if (d < 1.55) {
+        b.body.applyImpulse({ x: dirX * force, y: 2.8, z: dirZ * force }, true);
+        b.fuseTimer = Math.min(b.fuseTimer, 1.8);
+        hitAny = true;
+      }
+    }
+    return hitAny;
+  }
+
+  public update(dt: number, _elapsedRoundTime: number): Array<{ x: number; y: number; z: number }> {
     for (const p of this.props) {
       clampBodyVelocities(p.body, 18, 16);
       const t = p.body.translation();
       const r = p.body.rotation();
       p.mesh.position.set(t.x, t.y, t.z);
       p.mesh.quaternion.set(r.x, r.y, r.z, r.w);
-      const overRoof = this.getTileStateAt(t.x, t.z) === 'intact' && t.y > -0.2;
-      p.shadow.visible = overRoof;
-      if (overRoof) {
-        p.shadow.position.set(t.x, 0.018, t.z);
-      }
       if (t.y < -20) {
         p.mesh.visible = false;
-        p.shadow.visible = false;
       }
     }
+
+    // Animate floating rooftop power-ups
+    for (let i = this.powerUps.length - 1; i >= 0; i--) {
+      const pu = this.powerUps[i];
+      pu.age += dt;
+      if (pu.age >= pu.life) {
+        this.group.remove(pu.mesh, pu.beam);
+        this.powerUps.splice(i, 1);
+        continue;
+      }
+      // Smooth sky drop-in over first 0.75s, then gentle float & spin!
+      const dropT = Math.min(1, pu.age / 0.75);
+      const dropEase = 1 - Math.pow(1 - dropT, 3);
+      const hoverY = THREE.MathUtils.lerp(6.5, 0.78, dropEase) + Math.sin(pu.age * 4.2) * 0.14;
+      pu.mesh.position.set(pu.x, hoverY, pu.z);
+      pu.mesh.rotation.y += dt * 2.4;
+
+      const beamMat = pu.beam.material as THREE.MeshBasicMaterial;
+      if (pu.age < 2.2) {
+        beamMat.opacity = 0.34 * (1 - pu.age / 2.2);
+        pu.beam.visible = true;
+      } else {
+        pu.beam.visible = false;
+      }
+      // Blink fast in last 3s before expiring
+      if (pu.life - pu.age < 3.0) {
+        pu.mesh.visible = Math.floor(pu.age * 10) % 2 === 0;
+      }
+    }
+
+    // Step ticking Explosive Chaos Barrels
+    const explosions: Array<{ x: number; y: number; z: number }> = [];
+    for (let i = this.barrels.length - 1; i >= 0; i--) {
+      const b = this.barrels[i];
+      if (b.exploded) continue;
+      clampBodyVelocities(b.body, 22, 18);
+      const t = b.body.translation();
+      const r = b.body.rotation();
+      b.mesh.position.set(t.x, t.y, t.z);
+      b.mesh.quaternion.set(r.x, r.y, r.z, r.w);
+
+      if (t.y < -15) {
+        b.exploded = true;
+        this.group.remove(b.mesh);
+        this.barrels.splice(i, 1);
+        continue;
+      }
+
+      b.fuseTimer -= dt;
+      const urgency = 1 - Math.max(0, b.fuseTimer / b.maxFuse);
+      const blink = Math.sin(b.fuseTimer * (8 + urgency * 32)) > 0;
+      b.bodyMat.emissive.setHex(blink ? 0xfacc15 : 0x7f1d1d);
+      b.bodyMat.emissiveIntensity = blink ? 0.9 + urgency * 1.1 : 0.3;
+      const swell = 1 + (b.fuseTimer < 1.2 ? (1.2 - b.fuseTimer) * 0.24 : 0);
+      b.mesh.scale.setScalar(swell);
+
+      if (b.fuseTimer <= 0) {
+        b.exploded = true;
+        explosions.push({ x: t.x, y: t.y, z: t.z });
+        this.group.remove(b.mesh);
+        this.world.removeRigidBody(b.body);
+        this.barrels.splice(i, 1);
+      }
+    }
+    return explosions;
   }
 
   /** Solid apartment rooftop: intact everywhere inside the 20m x 16m slab, gone past the drop edge. */

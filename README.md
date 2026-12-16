@@ -15,7 +15,15 @@ Playable 3D active-ragdoll Sumo wrestling browser game built with **Three.js**, 
 - `Left Click` / `J` / `Q` / `SPACE` (while grabbing) — Throw toward rooftop edge
 - `Shift` / `C` — Jump (press Attack in mid-air for Flying Belly-Flop Dive)
 - `SPACE` — Hold & release to Sumo *Tachiai* Dash
+- `F` — Hold to guard, tap on hit for Perfect Parry
+- `Q` / `X` — Ultimate *Shiko* stomp (needs full Rage)
+- `ESC` — Pause
 - `R` — Reset round
+
+## Game Modes
+Tournament (first to 3), Survival (KO streak), and 1v1 Duel, with falling power-ups and rooftop chaos events.
+
+See [HANDOFF.md](HANDOFF.md) for code structure, open issues, and next steps.
 
 ## Run Locally
 ```bash

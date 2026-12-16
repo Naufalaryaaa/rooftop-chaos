@@ -3,7 +3,7 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import { loadGameAssets } from './game/AssetLoader';
 import { GameEngine } from './game/GameEngine';
 import { Hud } from './ui/Hud';
-import type { RoundHudSnapshot } from './types';
+import type { HitPopupEvent, RoundHudSnapshot } from './types';
 
 async function bootstrap(): Promise<void> {
   const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
@@ -21,13 +21,24 @@ async function bootstrap(): Promise<void> {
     hud?.update(snapshot);
   };
 
-  engine = new GameEngine(canvas, assets, onHudUpdate);
+  const onHitPopup = (popup: HitPopupEvent) => {
+    hud?.spawnHitPopup(popup);
+  };
+
+  engine = new GameEngine(canvas, assets, onHudUpdate, onHitPopup);
   hud = new Hud(hudRoot, {
     onStart: () => engine?.startGame(),
     onNextRound: () => engine?.nextRound(),
+    onResetRound: () => engine?.resetRound(true),
+    onReturnToTitle: () => engine?.returnToTitle(),
+    onTogglePause: () => engine?.togglePause(),
     onChangeFloppiness: (key) => engine?.setFloppiness(key),
+    onChangeMode: (mode) => engine?.setGameMode(mode),
+    onChangeDifficulty: (diff) => engine?.setDifficulty(diff),
+    onChangePlayerColor: (color) => engine?.setPlayerColor(color),
     onToggleMute: () => engine?.toggleMute() ?? false,
   });
+  engine.syncHud();
 }
 
 void bootstrap();

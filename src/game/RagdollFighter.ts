@@ -13,16 +13,15 @@ import type {
   FloppinessConfig,
   GrabMode,
   InputState,
+  PowerUpType,
   TileState,
 } from '../types';
 import type { Arena } from './Arena';
 import type { Particles } from './Particles';
-import {
-  getBlobShadowTexture,
-  getMawashiSilkWeaveMap,
-} from './ProceduralTextures';
+import { getMawashiSilkWeaveMap } from './ProceduralTextures';
 
 export type PunchVariant = 'hook' | 'uppercut' | 'tsuppari' | 'haymaker';
+export type HitOutcome = 'hit' | 'knockdown' | 'guard' | 'parry';
 
 const RAY_TILE_FILTER = makeCollisionGroups(0xffff, 0x0001);
 const MAX_CHARGE = 1.05;
@@ -172,6 +171,8 @@ export class RagdollFighter {
   private readonly totalMass: number;
   private readonly visualScale: number;
   private readonly skinMat: THREE.MeshStandardMaterial;
+  private readonly mawashiMat: THREE.MeshStandardMaterial;
+  private readonly fistGlowMat: THREE.MeshBasicMaterial;
 
   // True 7-Body Full-Human Active Ragdoll!
   public readonly pelvis: RAPIER.RigidBody;
@@ -251,11 +252,7 @@ export class RagdollFighter {
   private readonly dizzyGroup = new THREE.Group();
   private readonly fistGlowL: THREE.Mesh;
   private readonly fistGlowR: THREE.Mesh;
-  private readonly chargeRing: THREE.Mesh;
-  private readonly chargeRingMat: THREE.MeshBasicMaterial;
   private readonly throwAimArrow: THREE.Mesh | null = null;
-  private readonly blobShadow: THREE.Mesh;
-  private readonly blobShadowMat: THREE.MeshBasicMaterial;
   private readonly playerMarker: THREE.Mesh | null = null;
 
   private readonly ownedMaterials: THREE.Material[] = [];
@@ -279,6 +276,22 @@ export class RagdollFighter {
   public lastAttackerId: number | null = null;
   public lastAttackerTimer = 0;
   public isTeeteringOnEdge = false;
+
+  // Combat depth: Guard / Perfect Parry, Yokozuna Shiko Ultimate, Power-Up Buffs & Wind!
+  public rageMeter = 0;
+  public isGuarding = false;
+  public parryWindowTimer = 0;
+  public parrySuccessTimer = 0;
+  public shikoAnimTimer = 0;
+  private shikoImpactReady = false;
+  private shikoImpactFired = false;
+  public activeBuff: PowerUpType | null = null;
+  public buffTimer = 0;
+  public buffMaxDuration = 8;
+  private currentScaleMult = 1.0;
+  public kos = 0;
+  public externalWindX = 0;
+  public externalWindZ = 0;
 
   // Grab / Hug / Carry / Throw state
   public grabMode: GrabMode = 'none';
@@ -309,6 +322,11 @@ export class RagdollFighter {
   private jumpBufferTimer = 0;
   private punchBufferTimer = 0;
   private hitFlashTimer = 0;
+  private hitFlashDuration = 0.18;
+  private hitFlashIsGold = false;
+  private hitJiggleTimer = 0;
+  private trailSparkClock = 0;
+  private skidDustClock = 0;
   private groundY = 0;
   private chargeTime = 0;
   private wasDashHeld = false;
@@ -615,6 +633,7 @@ export class RagdollFighter {
       }),
     );
     enhanceMawashiFabricMaterial(mawashiMat);
+    this.mawashiMat = mawashiMat;
 
     const sagariMat = this.trackMat(
       new THREE.MeshStandardMaterial({
@@ -736,49 +755,20 @@ export class RagdollFighter {
     }
     this.dizzyGroup.visible = false;
 
-    // Heavy Sumo Slap Glow Halo
+    // Heavy Sumo Slap / Charge / Parry Glow Halo on hands (replaces ground circle cleanly!)
     const fistGlowGeo = this.trackGeo(new THREE.SphereGeometry(0.22, 10, 8));
-    const fistGlowMat = this.trackMat(
+    this.fistGlowMat = this.trackMat(
       new THREE.MeshBasicMaterial({
         color: 0xfde047,
         transparent: true,
-        opacity: 0.55,
+        opacity: 0.58,
         depthWrite: false,
       }),
     );
-    this.fistGlowL = new THREE.Mesh(fistGlowGeo, fistGlowMat);
-    this.fistGlowR = new THREE.Mesh(fistGlowGeo, fistGlowMat);
+    this.fistGlowL = new THREE.Mesh(fistGlowGeo, this.fistGlowMat);
+    this.fistGlowR = new THREE.Mesh(fistGlowGeo, this.fistGlowMat);
     this.fistGlowL.visible = false;
     this.fistGlowR.visible = false;
-
-    // Ground Charge Ring
-    const ringGeo = this.trackGeo(new THREE.RingGeometry(0.52, 0.72, 28));
-    this.chargeRingMat = this.trackMat(
-      new THREE.MeshBasicMaterial({
-        color: config.color,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.8,
-        depthWrite: false,
-      }),
-    );
-    this.chargeRing = new THREE.Mesh(ringGeo, this.chargeRingMat);
-    this.chargeRing.rotation.x = -Math.PI * 0.5;
-    this.chargeRing.visible = false;
-
-    // Ground Contact Shadow
-    const shadowGeo = this.trackGeo(new THREE.PlaneGeometry(1.52, 1.52));
-    this.blobShadowMat = this.trackMat(
-      new THREE.MeshBasicMaterial({
-        map: getBlobShadowTexture(),
-        transparent: true,
-        depthWrite: false,
-        opacity: 0.6,
-      }),
-    );
-    this.blobShadow = new THREE.Mesh(shadowGeo, this.blobShadowMat);
-    this.blobShadow.rotation.x = -Math.PI * 0.5;
-    this.blobShadow.position.y = 0.02;
 
     if (config.isPlayer) {
       const markerGeo = this.trackGeo(new THREE.ConeGeometry(0.16, 0.26, 4));
@@ -819,14 +809,7 @@ export class RagdollFighter {
       scene.add(this.throwAimArrow);
     }
 
-    scene.add(
-      this.rootGroup,
-      this.dizzyGroup,
-      this.fistGlowL,
-      this.fistGlowR,
-      this.chargeRing,
-      this.blobShadow,
-    );
+    scene.add(this.rootGroup, this.dizzyGroup, this.fistGlowL, this.fistGlowR);
 
     this.captureCurrTransforms();
     this.capturePrevTransforms();
@@ -948,8 +931,8 @@ export class RagdollFighter {
       this.punchPhase = 'none';
       this.punchChargeRatio = 0;
       this.diveActiveTimer = 0;
-      this.chargeRing.visible = false;
-      this.blobShadow.visible = false;
+      this.isGuarding = false;
+      this.shikoAnimTimer = 0;
       if (this.throwAimArrow) this.throwAimArrow.visible = false;
       if (this.config.isPlayer) sound.stopCharge();
       sound.playKO();
@@ -967,6 +950,29 @@ export class RagdollFighter {
     if (this.hitFlashTimer > 0) {
       this.hitFlashTimer = Math.max(0, this.hitFlashTimer - dt);
     }
+    if (this.hitJiggleTimer > 0) {
+      this.hitJiggleTimer = Math.max(0, this.hitJiggleTimer - dt);
+    }
+    if (this.parryWindowTimer > 0) {
+      this.parryWindowTimer = Math.max(0, this.parryWindowTimer - dt);
+    }
+    if (this.parrySuccessTimer > 0) {
+      this.parrySuccessTimer = Math.max(0, this.parrySuccessTimer - dt);
+    }
+    if (this.buffTimer > 0) {
+      this.buffTimer = Math.max(0, this.buffTimer - dt);
+      if (this.buffTimer <= 0) {
+        this.activeBuff = null;
+      }
+    }
+    if (this.shikoAnimTimer > 0) {
+      this.shikoAnimTimer = Math.max(0, this.shikoAnimTimer - dt);
+      if (!this.shikoImpactFired && this.shikoAnimTimer <= 0.34) {
+        this.shikoImpactFired = true;
+        this.shikoImpactReady = true;
+        this.triggerSquash(0.14);
+      }
+    }
     if (input.punchJustPressed) {
       this.punchBufferTimer = 0.16;
     } else if (this.punchBufferTimer > 0) {
@@ -976,6 +982,24 @@ export class RagdollFighter {
       this.jumpBufferTimer = 0.14;
     } else if (this.jumpBufferTimer > 0) {
       this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
+    }
+
+    // Apply Rooftop Wind Gust chaos force (reduced when guarding, giant, or iron-buffered!)
+    if (Math.abs(this.externalWindX) > 0.01 || Math.abs(this.externalWindZ) > 0.01) {
+      const resist =
+        this.isGuarding || this.activeBuff === 'iron'
+          ? 0.25
+          : this.activeBuff === 'giant'
+            ? 0.55
+            : 1.0;
+      this.pelvis.addForce(
+        { x: this.externalWindX * resist, y: 0, z: this.externalWindZ * resist },
+        true,
+      );
+      this.torso.addForce(
+        { x: this.externalWindX * 0.45 * resist, y: 0, z: this.externalWindZ * 0.45 * resist },
+        true,
+      );
     }
 
     // Update true acceleration-driven secondary spring lag on forearms & knees
@@ -1143,7 +1167,18 @@ export class RagdollFighter {
         this.pelvis.setAngvel({ x: pav.x * 0.88, y: pav.y * 0.9, z: pav.z * 0.88 }, true);
         const tav = this.torso.angvel();
         this.torso.setAngvel({ x: tav.x * 0.88, y: tav.y * 0.9, z: tav.z * 0.88 }, true);
+
+        // Skidding dust trail when sliding across concrete after getting knocked out!
+        const slideSpeed = Math.hypot(lvPre.x, lvPre.z);
+        if (slideSpeed > 2.6) {
+          this.skidDustClock += dt;
+          if (this.skidDustClock >= 0.07) {
+            this.skidDustClock = 0;
+            particles.spawnDust(pos.x, this.groundY + 0.05, pos.z, 2);
+          }
+        }
       }
+      this.isGuarding = false;
 
       // Almost-zero springs so all 7 body parts flop, fold, splay & drag completely organically!
       this.applyLimbSprings(floppiness, 0.015, input, dt);
@@ -1201,14 +1236,55 @@ export class RagdollFighter {
     }
     const clampedMove = Math.min(1, moveMag);
 
+    // --- YOKOZUNA SHIKO EARTHQUAKE ULTIMATE (Press Q when Rage 100%!) ---
+    if (
+      input.ultimatePressed &&
+      this.rageMeter >= 1.0 &&
+      this.grounded &&
+      this.grabMode === 'none' &&
+      this.shikoAnimTimer <= 0
+    ) {
+      this.rageMeter = 0;
+      this.shikoAnimTimer = 0.62;
+      this.shikoImpactReady = false;
+      this.shikoImpactFired = false;
+      this.punchPhase = 'none';
+      this.punchChargeRatio = 0;
+      this.chargeTime = 0;
+      this.chargeRatio = 0;
+      this.isGuarding = false;
+      this.hitFlashTimer = 0.28;
+      this.hitFlashDuration = 0.28;
+      this.hitFlashIsGold = true;
+      if (this.config.isPlayer) sound.stopCharge();
+      sound.playLift();
+    }
+
+    // --- SUMO GUARD & PERFECT PARRY (Hold F = Brace, Tap F right on impact = Perfect Parry!) ---
+    const canGuard =
+      this.grounded &&
+      this.grabMode === 'none' &&
+      this.dashActiveTimer <= 0 &&
+      this.punchPhase === 'none' &&
+      this.throwAnimTimer <= 0 &&
+      this.shikoAnimTimer <= 0 &&
+      this.staggerTimer <= 0;
+
+    if (input.guardJustPressed && canGuard) {
+      this.parryWindowTimer = 0.24;
+    }
+    this.isGuarding = input.guardHeld && canGuard;
+
     // --- JUMP (Shift / C, with crisp 0.14s input buffer) & MID-AIR FLYING BELLY-FLOP DIVE! ---
     if (
       this.jumpBufferTimer > 0 &&
       (this.grounded || this.coyoteTime > 0) &&
       this.jumpCooldown <= 0 &&
-      this.grabMode !== 'hug'
+      this.grabMode !== 'hug' &&
+      this.shikoAnimTimer <= 0
     ) {
       this.jumpBufferTimer = 0;
+      this.isGuarding = false;
       this.performJump(sound, particles);
     } else if (
       !this.grounded &&
@@ -1223,6 +1299,8 @@ export class RagdollFighter {
 
     this.isReachingGrab =
       input.grabHeld &&
+      !this.isGuarding &&
+      this.shikoAnimTimer <= 0 &&
       this.grabMode === 'none' &&
       this.dashActiveTimer <= 0 &&
       this.punchPhase === 'none' &&
@@ -1234,6 +1312,8 @@ export class RagdollFighter {
     // --- CHARGE & SUMO TACHIAI DASH ---
     const canDash =
       (this.grounded || this.coyoteTime > 0) &&
+      !this.isGuarding &&
+      this.shikoAnimTimer <= 0 &&
       this.dashCooldown <= 0 &&
       this.dashActiveTimer <= 0 &&
       this.grabMode === 'none' &&
@@ -1284,16 +1364,19 @@ export class RagdollFighter {
     this.moveBlend += (targetMoveBlend - this.moveBlend) * Math.min(1, dt * 8.5);
 
     if (this.grounded && this.dashActiveTimer <= 0) {
-      let maxSpeed = 3.85;
-      if (this.staggerTimer > 0) maxSpeed = 1.65;
+      const spicyBoost = this.activeBuff === 'spicy' ? 1.38 : 1.0;
+      let maxSpeed = 3.85 * spicyBoost;
+      if (this.shikoAnimTimer > 0) maxSpeed = 0.6;
+      else if (this.isGuarding) maxSpeed = 1.65;
+      else if (this.staggerTimer > 0) maxSpeed = 1.65;
       else if (this.recoveryTimer < RECOVERY_DURATION * 0.6) maxSpeed = 1.25;
       else if (this.chargeTime > 0) maxSpeed = 1.45;
       else if (this.punchPhase === 'windup') maxSpeed = this.punchIsHeavy ? 1.55 : 2.15;
       else if (this.punchPhase === 'strike') maxSpeed = 2.25;
       else if (this.isBeingGrabbed) maxSpeed = 1.75;
-      else if (this.grabMode === 'carry') maxSpeed = 2.65;
-      else if (this.grabMode === 'hug') maxSpeed = 2.15;
-      else if (this.isReachingGrab) maxSpeed = 3.3;
+      else if (this.grabMode === 'carry') maxSpeed = 2.65 * spicyBoost;
+      else if (this.grabMode === 'hug') maxSpeed = 2.15 * spicyBoost;
+      else if (this.isReachingGrab) maxSpeed = 3.3 * spicyBoost;
 
       const desiredVx = mx * maxSpeed;
       const desiredVz = mz * maxSpeed;
@@ -1323,10 +1406,43 @@ export class RagdollFighter {
       const footSign = Math.sin(this.walkPhase) >= 0 ? 1 : -1;
       if (footSign !== this.prevFootSign) {
         this.prevFootSign = footSign;
-        particles.spawnDust(pos.x, this.groundY + 0.03, pos.z, 1);
+        particles.spawnDust(pos.x, this.groundY + 0.03, pos.z, this.activeBuff === 'giant' ? 3 : 1);
       }
     } else {
       this.walkPhase += dt * 0.85;
+    }
+
+    // Skidding dust while staggered backward after taking a punch!
+    if (this.staggerTimer > 0 && this.grounded && horizSpeed > 1.8) {
+      this.skidDustClock += dt;
+      if (this.skidDustClock >= 0.08) {
+        this.skidDustClock = 0;
+        particles.spawnDust(pos.x, this.groundY + 0.04, pos.z, 2);
+      }
+    }
+
+    // Rising energy sparks during Dash/Heavy Charge, Spicy Turbo, or Full Rage (replaces old ground circle!)
+    const activeCharge = Math.max(this.chargeRatio, this.punchIsHeavy ? this.punchChargeRatio : 0);
+    if (
+      activeCharge > 0.08 ||
+      this.activeBuff === 'spicy' ||
+      this.rageMeter >= 1.0 ||
+      this.shikoAnimTimer > 0
+    ) {
+      this.trailSparkClock += dt;
+      const interval = activeCharge > 0.08 || this.shikoAnimTimer > 0 ? 0.065 : 0.13;
+      if (this.trailSparkClock >= interval) {
+        this.trailSparkClock = 0;
+        const sparkCol =
+          this.shikoAnimTimer > 0 || this.rageMeter >= 1.0
+            ? 0xfacc15
+            : this.activeBuff === 'spicy'
+              ? 0xf97316
+              : this.punchIsHeavy
+                ? 0xfef08a
+                : this.config.color;
+        particles.spawnTrailSpark(pos.x, this.groundY + 0.35, pos.z, sparkCol);
+      }
     }
 
     // --- CRITICALLY DAMPED GROUNDED LEG SUSPENSION (EXACT SOLE CONTACT, ZERO FLOATING!) ---
@@ -1344,6 +1460,10 @@ export class RagdollFighter {
 
       if (this.staggerTimer > 0) {
         targetH -= 0.068 * (this.staggerTimer / this.staggerDuration);
+      } else if (this.shikoAnimTimer > 0) {
+        targetH += this.shikoAnimTimer > 0.34 ? 0.04 : -0.11;
+      } else if (this.isGuarding) {
+        targetH -= 0.095;
       } else if (this.chargeTime > 0) {
         targetH -= 0.13 * this.chargeRatio;
       } else if (this.punchPhase === 'windup') {
@@ -1525,6 +1645,8 @@ export class RagdollFighter {
       this.grabMode !== 'none' ||
       this.dashActiveTimer > 0 ||
       this.throwAnimTimer > 0 ||
+      this.isGuarding ||
+      this.shikoAnimTimer > 0 ||
       this.staggerTimer > 0.14
     ) {
       this.punchPhase = 'none';
@@ -1598,7 +1720,7 @@ export class RagdollFighter {
         this.punchTimer = 0;
         this.punchChargeRatio = 0;
         this.punchIsDoublePalm = false;
-        this.punchCooldown = 0.12;
+        this.punchCooldown = this.activeBuff === 'spicy' ? 0.05 : 0.12;
       }
     }
   }
@@ -1690,7 +1812,7 @@ export class RagdollFighter {
 
     this.dashActiveTimer = DASH_ACTIVE_DURATION;
     this.dashPower = power;
-    this.dashCooldown = DASH_COOLDOWN;
+    this.dashCooldown = this.activeBuff === 'spicy' ? DASH_COOLDOWN * 0.55 : DASH_COOLDOWN;
     this.coyoteTime = 0;
     this.chargeTime = 0;
     this.chargeRatio = 0;
@@ -1794,6 +1916,19 @@ export class RagdollFighter {
       // Stage 1 clumsy get-up: lean forward pushing chest up off concrete!
       torsoExtraPitch = 0.42 * (1 - recovProg / 0.48);
       torsoYawOffset = Math.sin(recovProg * Math.PI * 3) * 0.16;
+    } else if (this.shikoAnimTimer > 0) {
+      // Dramatic Yokozuna Shiko Stomp: torso leans opposite raised right leg, then slams forward!
+      if (this.shikoAnimTimer > 0.34) {
+        torsoExtraPitch = -0.18;
+        torsoExtraRoll = -0.26;
+      } else {
+        torsoExtraPitch = 0.24;
+        torsoExtraRoll = 0;
+      }
+      torsoYawOffset = 0;
+    } else if (this.isGuarding) {
+      torsoExtraPitch = 0.14;
+      torsoYawOffset = 0;
     } else if (this.chargeTime > 0) {
       torsoExtraPitch = 0.26 * this.chargeRatio;
       torsoYawOffset = 0;
@@ -2118,6 +2253,31 @@ export class RagdollFighter {
         armPitchL = THREE.MathUtils.lerp(-0.28, -1.2, t);
         armRollL = THREE.MathUtils.lerp(-0.34, -0.16, t);
       }
+    } else if (this.shikoAnimTimer > 0) {
+      // Iconic Yokozuna Shiko Stomp arms flared wide like a champion!
+      if (this.shikoAnimTimer > 0.34) {
+        armPitchL = -1.65;
+        armPitchR = -1.65;
+        armRollL = -1.05;
+        armRollR = 1.05;
+      } else {
+        armPitchL = -0.82;
+        armPitchR = -0.82;
+        armRollL = -0.82;
+        armRollR = 0.82;
+      }
+      armBoostL = 2.6;
+      armBoostR = 2.6;
+    } else if (this.isGuarding || this.parrySuccessTimer > 0.15) {
+      // Braced Sumo cross-arm guard protecting face & chest!
+      armPitchL = -1.32;
+      armPitchR = -1.32;
+      armRollL = -0.26;
+      armRollR = 0.26;
+      armYawL = 0.42;
+      armYawR = -0.42;
+      armBoostL = 2.8;
+      armBoostR = 2.8;
     } else if (this.chargeTime > 0) {
       armPitchL = 0.58 * this.chargeRatio;
       armPitchR = 0.58 * this.chargeRatio;
@@ -2176,10 +2336,149 @@ export class RagdollFighter {
     );
   }
 
+  public addRage(amount: number): void {
+    if (!this.alive) return;
+    this.rageMeter = Math.min(1, this.rageMeter + amount);
+  }
+
+  public getAttackPowerMultiplier(): number {
+    if (this.activeBuff === 'giant') return 1.42;
+    if (this.activeBuff === 'spicy') return 1.15;
+    return 1.0;
+  }
+
+  public applyPowerUp(type: PowerUpType): void {
+    if (type === 'rage') {
+      this.rageMeter = 1.0;
+      this.hitFlashDuration = 0.26;
+      this.hitFlashTimer = 0.26;
+      this.hitFlashIsGold = true;
+      this.triggerSquash(0.11);
+      return;
+    }
+    this.activeBuff = type;
+    this.buffMaxDuration = type === 'giant' ? 9.0 : type === 'iron' ? 8.5 : 8.0;
+    this.buffTimer = this.buffMaxDuration;
+    this.hitFlashDuration = 0.24;
+    this.hitFlashTimer = 0.24;
+    this.hitFlashIsGold = true;
+    this.triggerSquash(0.11);
+  }
+
+  public consumeShikoImpact(): boolean {
+    if (this.shikoImpactReady) {
+      this.shikoImpactReady = false;
+      return true;
+    }
+    return false;
+  }
+
+  public isHitFlashing(): boolean {
+    return this.hitFlashTimer > 0 && !this.hitFlashIsGold;
+  }
+
+  /**
+   * Stagger recoil applied to an attacker whose strike was PERFECT-PARRIED!
+   */
+  public receiveParryRecoil(dirX: number, dirZ: number, floppiness: FloppinessConfig): void {
+    this.punchPhase = 'none';
+    this.punchChargeRatio = 0;
+    this.dashActiveTimer = 0;
+    this.diveActiveTimer = 0;
+    this.chargeTime = 0;
+    this.chargeRatio = 0;
+    this.pelvis.applyImpulse({ x: dirX * 9.5, y: 0.4, z: dirZ * 9.5 }, true);
+    this.torso.applyImpulse({ x: dirX * 7.5, y: 0.6, z: dirZ * 7.5 }, true);
+    this.head.applyImpulse({ x: dirX * 4.2, y: 0.8, z: dirZ * 4.2 }, true);
+    this.staggerDuration = 0.72;
+    this.staggerTimer = 0.72;
+    this.staggerDirX = dirX;
+    this.staggerDirZ = dirZ;
+    this.staggerSide = Math.random() < 0.5 ? -1 : 1;
+    this.koMeter = Math.min(0.95, this.koMeter + 0.42);
+    this.hitFlashDuration = 0.22;
+    this.hitFlashTimer = 0.22;
+    this.hitFlashIsGold = false;
+    this.hitJiggleTimer = 0.14;
+    this.triggerSquash(0.12);
+    if (this.koMeter >= 0.92) {
+      this.stunTimer = Math.max(this.stunTimer, floppiness.stunDuration * 0.65);
+    }
+  }
+
+  /**
+   * Massive radial blast impulse from Yokozuna Shiko Stomp or Exploding Rooftop Barrel!
+   */
+  public receiveExplosionOrShiko(
+    dirX: number,
+    dirZ: number,
+    power: number,
+    lift: number,
+    floppiness: FloppinessConfig,
+  ): HitOutcome {
+    if (this.parryWindowTimer > 0) {
+      this.parryWindowTimer = 0;
+      this.parrySuccessTimer = 0.48;
+      this.addRage(0.35);
+      this.hitFlashDuration = 0.24;
+      this.hitFlashTimer = 0.24;
+      this.hitFlashIsGold = true;
+      this.triggerSquash(0.09);
+      return 'parry';
+    }
+    const resist =
+      this.activeBuff === 'iron'
+        ? 0.42
+        : this.isGuarding
+          ? 0.36
+          : this.activeBuff === 'giant'
+            ? 0.68
+            : 1.0;
+    const mult = power * floppiness.knockbackMult * resist;
+
+    this.pelvis.applyImpulse({ x: dirX * 14.5 * mult, y: lift * mult, z: dirZ * 14.5 * mult }, true);
+    this.torso.applyImpulse(
+      { x: dirX * 13.0 * mult, y: lift * 0.85 * mult, z: dirZ * 13.0 * mult },
+      true,
+    );
+    this.head.applyImpulse(
+      { x: dirX * 7.2 * mult, y: lift * 0.6 * mult, z: dirZ * 7.2 * mult },
+      true,
+    );
+
+    this.addRage(0.16);
+    this.hitFlashDuration = 0.22;
+    this.hitFlashTimer = 0.22;
+    this.hitFlashIsGold = false;
+    this.hitJiggleTimer = 0.12;
+    this.triggerSquash(0.13);
+
+    if (this.isGuarding) {
+      return 'guard';
+    }
+    this.chargeTime = 0;
+    this.chargeRatio = 0;
+    this.punchPhase = 'none';
+    this.dashActiveTimer = 0;
+    this.diveActiveTimer = 0;
+    if (this.activeBuff !== 'iron' && power >= 0.72) {
+      this.stunTimer = Math.max(this.stunTimer, floppiness.stunDuration * 0.72 * power);
+      return 'knockdown';
+    }
+    this.staggerDuration = 0.45;
+    this.staggerTimer = 0.45;
+    this.staggerDirX = dirX;
+    this.staggerDirZ = dirZ;
+    this.staggerSide = Math.random() < 0.5 ? -1 : 1;
+    return 'hit';
+  }
+
   /**
    * Realistic Heavy-Human Punch Impact (ZERO balloon floating!):
-   * - Light/Medium hits: Grounded head/chest whiplash + clumsy 2-step backward stagger trying not to fall!
-   * - Heavy Haymaker / KO-threshold hits: Low-arc human trip-topple -> heavy THUD & slide onto concrete!
+   * - Perfect Parry window: blocks 100%, triggers golden parry counter!
+   * - Active Guard: reduces knockback 68%, zero stagger!
+   * - Light/Medium hits: Grounded head/chest whiplash + unmistakable red hit flash + stagger!
+   * - Heavy Haymaker / KO-threshold hits: Low-arc human trip-topple -> heavy THUD & slide!
    */
   public receivePunchHit(
     dirX: number,
@@ -2188,17 +2487,45 @@ export class RagdollFighter {
     isHeavy: boolean,
     floppiness: FloppinessConfig,
     variant: PunchVariant = 'hook',
-  ): boolean {
-    const mult = power * floppiness.knockbackMult;
-    const koGain = isHeavy
-      ? 1.05
-      : variant === 'tsuppari'
-        ? 0.58
-        : variant === 'uppercut'
-          ? 0.4
-          : 0.36;
+  ): HitOutcome {
+    if (this.parryWindowTimer > 0) {
+      this.parryWindowTimer = 0;
+      this.parrySuccessTimer = 0.48;
+      this.addRage(0.35);
+      this.hitFlashDuration = 0.24;
+      this.hitFlashTimer = 0.24;
+      this.hitFlashIsGold = true;
+      this.triggerSquash(0.09);
+      return 'parry';
+    }
+
+    if (this.isGuarding) {
+      const chip = (isHeavy ? 5.2 : 3.2) * power;
+      this.pelvis.applyImpulse({ x: dirX * chip, y: 0, z: dirZ * chip }, true);
+      this.addRage(0.1);
+      this.hitFlashDuration = 0.14;
+      this.hitFlashTimer = 0.14;
+      this.hitFlashIsGold = true;
+      this.triggerSquash(0.06);
+      return 'guard';
+    }
+
+    const buffResist =
+      this.activeBuff === 'iron' ? 0.42 : this.activeBuff === 'giant' ? 0.62 : 1.0;
+    const mult = power * floppiness.knockbackMult * buffResist;
+    const koGain =
+      (isHeavy
+        ? 1.05
+        : variant === 'tsuppari'
+          ? 0.58
+          : variant === 'uppercut'
+            ? 0.4
+            : 0.36) * (this.activeBuff === 'iron' ? 0.3 : this.activeBuff === 'giant' ? 0.65 : 1.0);
     this.koMeter += koGain;
-    const causesKnockdown = isHeavy || this.koMeter >= 1.0;
+    const causesKnockdown =
+      this.activeBuff !== 'iron' && (isHeavy || this.koMeter >= 1.0);
+
+    this.addRage(isHeavy ? 0.2 : 0.12);
 
     this.chargeTime = 0;
     this.chargeRatio = 0;
@@ -2207,16 +2534,14 @@ export class RagdollFighter {
     this.punchIsDoublePalm = false;
     this.dashActiveTimer = 0;
     this.diveActiveTimer = 0;
+    this.shikoAnimTimer = 0;
 
     const fallAxisX = -dirZ;
     const fallAxisZ = dirX;
 
     if (!causesKnockdown) {
-      // --- REALISTIC GROUNDED HUMAN HIT-STAGGER (ZERO BALLOON LAUNCH!) ---
       const shove = (variant === 'tsuppari' ? 10.2 : 7.2) * mult;
-      // Pure horizontal stumble push on hips (y = 0 -> bare feet stay grounded & scramble backward!)
       this.pelvis.applyImpulse({ x: dirX * shove * 0.9, y: 0, z: dirZ * shove * 0.9 }, true);
-      // Sharp upper-body recoil + chin whiplash!
       this.torso.applyImpulse(
         {
           x: dirX * shove * 0.98,
@@ -2233,11 +2558,9 @@ export class RagdollFighter {
         },
         true,
       );
-      // Subtle arms flinch outward
       this.armL.applyImpulse({ x: -dirZ * 1.1 * mult, y: 0.25, z: dirX * 1.1 * mult }, true);
       this.armR.applyImpulse({ x: dirZ * 1.1 * mult, y: 0.25, z: -dirX * 1.1 * mult }, true);
 
-      // Directional twist/lean matching slap type!
       const twistY = variant === 'hook' ? -2.8 : variant === 'uppercut' ? 2.2 : 0;
       this.torso.applyTorqueImpulse(
         {
@@ -2248,20 +2571,22 @@ export class RagdollFighter {
         true,
       );
 
-      this.staggerDuration = variant === 'tsuppari' ? 0.44 : 0.36;
+      this.staggerDuration =
+        this.activeBuff === 'giant' ? 0.14 : variant === 'tsuppari' ? 0.44 : 0.36;
       this.staggerTimer = this.staggerDuration;
       this.staggerDirX = dirX;
       this.staggerDirZ = dirZ;
       this.staggerSide =
         variant === 'hook' ? -1 : variant === 'uppercut' ? 1 : Math.random() < 0.5 ? -1 : 1;
-      this.hitFlashTimer = 0.11;
-      this.triggerSquash(0.065);
-      return false;
+      this.hitFlashDuration = 0.18;
+      this.hitFlashTimer = 0.18;
+      this.hitFlashIsGold = false;
+      this.hitJiggleTimer = 0.1;
+      this.triggerSquash(0.11);
+      return 'hit';
     }
 
-    // --- HEAVY HUMAN KNOCKDOWN / CRUMPLE (LOW WEIGHTY ARC, HEAVY CONCRETE SPLAT!) ---
     const baseHoriz = isHeavy ? 15.2 * mult : 11.4 * mult;
-    // Calibrated for -32 m/s^2 gravity: lifts feet just off floor (~0.35m arc) so body slams THUD!
     const baseLift = isHeavy ? 3.5 * mult : 2.6 * mult;
 
     this.head.applyImpulse(
@@ -2292,7 +2617,6 @@ export class RagdollFighter {
       },
       true,
     );
-    // Legs lag & splay outward as upper body topples backward!
     this.legL.applyImpulse(
       {
         x: (dirX * 0.32 - dirZ * 0.32) * baseHoriz * 0.25,
@@ -2323,9 +2647,12 @@ export class RagdollFighter {
     this.staggerTimer = 0;
     const stunTime = floppiness.stunDuration * (isHeavy ? Math.max(0.95, power) : 0.85);
     this.stunTimer = Math.max(this.stunTimer, stunTime);
-    this.hitFlashTimer = 0.16;
-    this.triggerSquash(0.095);
-    return true;
+    this.hitFlashDuration = 0.24;
+    this.hitFlashTimer = 0.24;
+    this.hitFlashIsGold = false;
+    this.hitJiggleTimer = 0.14;
+    this.triggerSquash(0.145);
+    return 'knockdown';
   }
 
   public receiveHit(
@@ -2333,8 +2660,31 @@ export class RagdollFighter {
     dirZ: number,
     power: number,
     floppiness: FloppinessConfig,
-  ): void {
-    const mult = power * floppiness.knockbackMult;
+  ): HitOutcome {
+    if (this.parryWindowTimer > 0) {
+      this.parryWindowTimer = 0;
+      this.parrySuccessTimer = 0.48;
+      this.addRage(0.35);
+      this.hitFlashDuration = 0.24;
+      this.hitFlashTimer = 0.24;
+      this.hitFlashIsGold = true;
+      this.triggerSquash(0.09);
+      return 'parry';
+    }
+    if (this.isGuarding) {
+      const chip = 4.8 * power;
+      this.pelvis.applyImpulse({ x: dirX * chip, y: 0, z: dirZ * chip }, true);
+      this.addRage(0.14);
+      this.hitFlashDuration = 0.14;
+      this.hitFlashTimer = 0.14;
+      this.hitFlashIsGold = true;
+      this.triggerSquash(0.07);
+      return 'guard';
+    }
+
+    const buffResist =
+      this.activeBuff === 'iron' ? 0.42 : this.activeBuff === 'giant' ? 0.65 : 1.0;
+    const mult = power * floppiness.knockbackMult * buffResist;
     const lowLift = 3.2 * mult;
     this.torso.applyImpulse(
       { x: dirX * 11.4 * mult, y: lowLift * 0.65, z: dirZ * 11.4 * mult },
@@ -2362,6 +2712,7 @@ export class RagdollFighter {
       true,
     );
 
+    this.addRage(0.16);
     this.chargeTime = 0;
     this.chargeRatio = 0;
     this.punchPhase = 'none';
@@ -2369,20 +2720,26 @@ export class RagdollFighter {
     this.punchIsDoublePalm = false;
     this.dashActiveTimer = 0;
     this.diveActiveTimer = 0;
+    this.shikoAnimTimer = 0;
     this.staggerTimer = 0;
     this.hitSet.clear();
-    this.hitFlashTimer = 0.14;
-    this.triggerSquash(0.09);
+    this.hitFlashDuration = 0.22;
+    this.hitFlashTimer = 0.22;
+    this.hitFlashIsGold = false;
+    this.hitJiggleTimer = 0.13;
+    this.triggerSquash(0.135);
 
-    if (power >= 0.45) {
+    if (power >= 0.45 && this.activeBuff !== 'iron') {
       this.koMeter = 0;
       this.stunTimer = Math.max(this.stunTimer, floppiness.stunDuration * power);
+      return 'knockdown';
     }
+    return 'hit';
   }
 
   public triggerSquash(strength: number): void {
     this.squashTimer = 0.19;
-    this.squashStrength = Math.min(0.11, Math.max(this.squashStrength, strength));
+    this.squashStrength = Math.min(0.15, Math.max(this.squashStrength, strength));
   }
 
   /**
@@ -2459,8 +2816,6 @@ export class RagdollFighter {
       this.dizzyGroup.visible = false;
       this.fistGlowL.visible = false;
       this.fistGlowR.visible = false;
-      this.chargeRing.visible = false;
-      this.blobShadow.visible = false;
       if (this.throwAimArrow) this.throwAimArrow.visible = false;
       if (this.playerMarker) this.playerMarker.visible = false;
       return;
@@ -2524,22 +2879,73 @@ export class RagdollFighter {
       sx = 1 + stomp * 0.5;
     }
 
-    this.rootGroup.position.copy(vPelvisInterp);
-    this.rootGroup.quaternion.copy(qPelvis);
-    this.rootGroup.scale.set(
-      sx * this.visualScale,
-      sy * this.visualScale,
-      sx * this.visualScale,
-    );
+    const targetScaleMult = this.activeBuff === 'giant' ? 1.32 : 1.0;
+    this.currentScaleMult += (targetScaleMult - this.currentScaleMult) * Math.min(1, dt * 8.5);
+    const effScale = this.visualScale * this.currentScaleMult;
 
-    // Tactile warm hit-flash feedback on skin when struck!
+    this.rootGroup.position.copy(vPelvisInterp);
+    if (this.currentScaleMult > 1.01) {
+      this.rootGroup.position.y += (this.currentScaleMult - 1.0) * HIPS_REST_Y * 0.92;
+    }
+    if (this.hitJiggleTimer > 0) {
+      const j = (this.hitJiggleTimer / 0.14) * 0.085;
+      this.rootGroup.position.x += Math.sin(idleT * 85) * j;
+      this.rootGroup.position.z += Math.cos(idleT * 92) * j;
+    }
+
+    this.rootGroup.quaternion.copy(qPelvis);
+    this.rootGroup.scale.set(sx * effScale, sy * effScale, sx * effScale);
+
+    // Unmistakable visceral HIT-FLASH on skin & mawashi + Power-up / Rage aura tint!
     if (this.hitFlashTimer > 0) {
-      const f = this.hitFlashTimer / 0.16;
-      this.skinMat.emissive.setRGB(0.18 + f * 0.52, 0.06 + f * 0.18, 0.04 + f * 0.1);
-      this.skinMat.emissiveIntensity = 0.12 + f * 0.55;
-    } else if (this.skinMat.emissiveIntensity > 0.13) {
-      this.skinMat.emissive.setHex(0x2e100a);
-      this.skinMat.emissiveIntensity = 0.12;
+      const f = Math.min(1, this.hitFlashTimer / Math.max(0.01, this.hitFlashDuration));
+      if (this.hitFlashIsGold) {
+        this.skinMat.emissive.setRGB(0.95 * f + 0.18, 0.78 * f + 0.06, 0.2 * f + 0.04);
+        this.skinMat.emissiveIntensity = 0.15 + f * 1.15;
+        this.mawashiMat.emissive.setRGB(1.0 * f, 0.85 * f, 0.25 * f);
+        this.mawashiMat.emissiveIntensity = f * 0.95;
+      } else {
+        const hotWhite = f > 0.65 ? (f - 0.65) / 0.35 : 0;
+        this.skinMat.emissive.setRGB(
+          0.95 + hotWhite * 0.05,
+          0.14 + hotWhite * 0.82,
+          0.1 + hotWhite * 0.82,
+        );
+        this.skinMat.emissiveIntensity = 0.25 + f * 1.35;
+        this.mawashiMat.emissive.setRGB(1.0, 0.25 + hotWhite * 0.7, 0.2 + hotWhite * 0.7);
+        this.mawashiMat.emissiveIntensity = f * 0.95;
+      }
+      this.skinMat.metalness = 0.02;
+    } else if (this.activeBuff === 'iron') {
+      this.skinMat.emissive.setRGB(0.28, 0.42, 0.56);
+      this.skinMat.emissiveIntensity = 0.42;
+      this.skinMat.metalness = 0.68;
+      this.mawashiMat.emissive.setRGB(0.22, 0.36, 0.52);
+      this.mawashiMat.emissiveIntensity = 0.35;
+    } else if (this.activeBuff === 'spicy') {
+      const p = 0.5 + 0.5 * Math.sin(idleT * 14);
+      this.skinMat.emissive.setRGB(0.85, 0.24, 0.04);
+      this.skinMat.emissiveIntensity = 0.28 + p * 0.26;
+      this.skinMat.metalness = 0.02;
+      this.mawashiMat.emissive.setRGB(0.95, 0.32, 0.06);
+      this.mawashiMat.emissiveIntensity = 0.24 + p * 0.2;
+    } else if (this.rageMeter >= 1.0) {
+      const p = 0.5 + 0.5 * Math.sin(idleT * 10);
+      this.skinMat.emissive.setRGB(0.75, 0.48, 0.08);
+      this.skinMat.emissiveIntensity = 0.18 + p * 0.22;
+      this.skinMat.metalness = 0.04;
+      this.mawashiMat.emissive.setRGB(0.85, 0.58, 0.1);
+      this.mawashiMat.emissiveIntensity = 0.18 + p * 0.22;
+    } else {
+      if (this.skinMat.emissiveIntensity > 0.13 || this.skinMat.metalness > 0.05) {
+        this.skinMat.emissive.setHex(0x2e100a);
+        this.skinMat.emissiveIntensity = 0.12;
+        this.skinMat.metalness = 0.02;
+      }
+      if (this.mawashiMat.emissiveIntensity > 0.01) {
+        this.mawashiMat.emissive.setHex(0x000000);
+        this.mawashiMat.emissiveIntensity = 0;
+      }
     }
 
     // 3. WIDE ELASTIC SPINE -> CHEST -> NECK -> HEAD ARTICULATION!
@@ -2570,17 +2976,51 @@ export class RagdollFighter {
     // 5. LIVE EXPRESSIVE FACE (Blinking eyes, expressive brows, shocked stagger / gasp mouth!)
     this.syncFaceExpressions(dt);
 
-    // 6. Heavy Slap / Double-Palm Glow Halo
+    // 6. Heavy Slap / Double-Palm / Dash Charge / Guard / Shiko Hand Glow Halo (NO ground circle!)
+    const isChargingDash = this.chargeRatio > 0.06 && this.grounded;
+    const isGuardAura = this.isGuarding || this.parrySuccessTimer > 0.1;
+    const isShikoGlow = this.shikoAnimTimer > 0;
     const showHeavyGlow =
+      isChargingDash ||
+      isGuardAura ||
+      isShikoGlow ||
       (this.punchPhase === 'windup' && this.punchIsHeavy) ||
       (this.punchPhase === 'strike' && (this.punchIsHeavy || this.punchIsDoublePalm));
-    const showL = showHeavyGlow && (this.punchIsDoublePalm || this.punchHand === 'L');
-    const showR = showHeavyGlow && (this.punchIsDoublePalm || this.punchHand === 'R');
+    const showL =
+      showHeavyGlow &&
+      (isChargingDash ||
+        isGuardAura ||
+        isShikoGlow ||
+        this.punchIsDoublePalm ||
+        this.punchHand === 'L');
+    const showR =
+      showHeavyGlow &&
+      (isChargingDash ||
+        isGuardAura ||
+        isShikoGlow ||
+        this.punchIsDoublePalm ||
+        this.punchHand === 'R');
     this.fistGlowL.visible = showL;
     this.fistGlowR.visible = showR;
     if (showL || showR) {
+      if (this.parrySuccessTimer > 0.1 || isShikoGlow) {
+        this.fistGlowMat.color.setHex(0xfef08a);
+        this.fistGlowMat.opacity = 0.78;
+      } else if (this.isGuarding) {
+        this.fistGlowMat.color.setHex(0x60a5fa);
+        this.fistGlowMat.opacity = 0.52;
+      } else if (isChargingDash) {
+        this.fistGlowMat.color.setHex(this.config.color);
+        this.fistGlowMat.opacity = 0.45 + this.chargeRatio * 0.45;
+      } else {
+        this.fistGlowMat.color.setHex(0xfde047);
+        this.fistGlowMat.opacity = 0.62;
+      }
       const pulse = 0.92 + Math.sin(idleT * 24) * 0.2;
-      const sc = pulse * (0.85 + this.punchChargeRatio * 0.45);
+      const sc =
+        pulse *
+        (0.82 + Math.max(this.punchChargeRatio, this.chargeRatio) * 0.55) *
+        this.currentScaleMult;
       if (showL) {
         const bL = this.bones.get('Hand_L');
         if (bL) {
@@ -2602,27 +3042,14 @@ export class RagdollFighter {
     // 7. Orbiting Dizzy Stars
     if (this.stunTimer > 0) {
       this.dizzyGroup.visible = true;
-      this.dizzyGroup.position.set(vHeadInterp.x, vHeadInterp.y + 0.42, vHeadInterp.z);
+      this.dizzyGroup.position.set(vHeadInterp.x, vHeadInterp.y + 0.42 * this.currentScaleMult, vHeadInterp.z);
       this.dizzySpin += dt * 7.2;
       this.dizzyGroup.rotation.y = this.dizzySpin;
     } else {
       this.dizzyGroup.visible = false;
     }
 
-    // 8. Ground Charge Ring
-    const activeCharge = Math.max(this.chargeRatio, this.punchIsHeavy ? this.punchChargeRatio : 0);
-    if (activeCharge > 0.02 && this.grounded) {
-      this.chargeRing.visible = true;
-      this.chargeRing.position.set(vPelvisInterp.x, this.groundY + 0.025, vPelvisInterp.z);
-      const scale = 1.0 + activeCharge * 1.1;
-      this.chargeRing.scale.setScalar(scale);
-      this.chargeRingMat.color.setHex(this.punchIsHeavy ? 0xfacc15 : this.config.color);
-      this.chargeRingMat.opacity = 0.45 + activeCharge * 0.5;
-    } else {
-      this.chargeRing.visible = false;
-    }
-
-    // 9. Throw Aim Arrow
+    // 8. Throw Aim Arrow (only directional pointer when carrying someone, zero ground circle!)
     if (this.throwAimArrow) {
       const showAim = this.isGrabbing && this.grounded;
       this.throwAimArrow.visible = showAim;
@@ -2640,23 +3067,12 @@ export class RagdollFighter {
       }
     }
 
-    // 10. Ground Contact Shadow (anchored directly beneath bare soles!)
-    const overRoof = this.tileStateUnder === 'intact' && vPelvisInterp.y > -0.2;
-    this.blobShadow.visible = overRoof;
-    if (overRoof) {
-      const heightAbove = Math.max(0, vPelvisInterp.y - this.groundY - RIDE_HEIGHT);
-      const shadowScale = Math.max(0.42, 1.02 - heightAbove * 0.22);
-      this.blobShadow.position.set(vPelvisInterp.x, this.groundY + 0.014, vPelvisInterp.z);
-      this.blobShadow.scale.setScalar(shadowScale);
-      this.blobShadowMat.opacity = Math.max(0.1, 0.66 - heightAbove * 0.22);
-    }
-
-    // 11. Player Gold Chevron Indicator
+    // 9. Player Gold Chevron Indicator above head
     if (this.playerMarker) {
       this.playerMarker.visible = true;
       this.playerMarker.position.set(
         vHeadInterp.x,
-        vHeadInterp.y + 0.68 + Math.sin(idleT * 5.2) * 0.06,
+        vHeadInterp.y + 0.68 * this.currentScaleMult + Math.sin(idleT * 5.2) * 0.06,
         vHeadInterp.z,
       );
       this.playerMarker.rotation.y += dt * 2.4;
@@ -2664,6 +3080,7 @@ export class RagdollFighter {
   }
 
   private syncFaceExpressions(dt: number): void {
+    const isHitPain = this.hitFlashTimer > 0 && !this.hitFlashIsGold;
     const isPanicking =
       this.stunTimer > 0 ||
       this.staggerTimer > 0 ||
@@ -2674,6 +3091,8 @@ export class RagdollFighter {
     const isFierce =
       this.chargeTime > 0 ||
       this.dashActiveTimer > 0 ||
+      this.shikoAnimTimer > 0 ||
+      this.isGuarding ||
       this.punchPhase === 'windup' ||
       this.punchPhase === 'strike' ||
       this.throwAnimTimer > 0;
@@ -2687,7 +3106,7 @@ export class RagdollFighter {
     if (this.blinkDur > 0) this.blinkDur = Math.max(0, this.blinkDur - dt);
 
     const bLerp = Math.min(1, dt * 14);
-    const targetLift = isPanicking ? 0.026 : isFierce ? -0.014 : 0;
+    const targetLift = isHitPain ? 0.032 : isPanicking ? 0.026 : isFierce ? -0.016 : 0;
     if (this.browsMesh) {
       this.browsMesh.position.y +=
         (this.browsBasePos.y + targetLift - this.browsMesh.position.y) * bLerp;
@@ -2698,8 +3117,15 @@ export class RagdollFighter {
         (this.browRBasePos.y + targetLift - this.browRMesh.position.y) * bLerp;
     }
 
-    const eyeScaleY = this.blinkDur > 0 && !isPanicking ? 0.14 : isPanicking ? 1.18 : 1.0;
-    const eyeScaleXZ = isPanicking ? 1.12 : 1.0;
+    // Painful >_< eye squint right when punched!
+    const eyeScaleY = isHitPain
+      ? 0.16
+      : this.blinkDur > 0 && !isPanicking
+        ? 0.14
+        : isPanicking
+          ? 1.18
+          : 1.0;
+    const eyeScaleXZ = isHitPain ? 1.16 : isPanicking ? 1.12 : 1.0;
     if (this.eyeLMesh && this.eyeRMesh) {
       this.eyeLMesh.scale.set(eyeScaleXZ, eyeScaleY, eyeScaleXZ);
       this.eyeRMesh.scale.set(eyeScaleXZ, eyeScaleY, eyeScaleXZ);
@@ -2711,7 +3137,7 @@ export class RagdollFighter {
     }
 
     if (this.mouthMesh) {
-      const targetMouthY = isPanicking ? 1.65 : isFierce ? 1.25 : 1.0;
+      const targetMouthY = isHitPain ? 1.95 : isPanicking ? 1.65 : isFierce ? 1.25 : 1.0;
       this.mouthMesh.scale.y +=
         (this.mouthBaseScale.y * targetMouthY - this.mouthMesh.scale.y) * bLerp;
     }
@@ -2785,6 +3211,9 @@ export class RagdollFighter {
       // 100% physics-driven loose ragdoll forearm bend
       elbowPitch = THREE.MathUtils.clamp(-0.48 + elbowLag * 1.1, -1.48, 0.02);
       elbowRoll = -sign * THREE.MathUtils.clamp(elbowLag * 0.45, -0.45, 0.45);
+    } else if (this.isGuarding || this.parrySuccessTimer > 0.15) {
+      elbowPitch = -1.18;
+      elbowRoll = -sign * 0.52;
     } else if (this.grabMode === 'hug') {
       elbowPitch = -0.1;
       elbowRoll = -sign * 0.88;
@@ -2904,6 +3333,29 @@ export class RagdollFighter {
       shinBendR = THREE.MathUtils.lerp(0.18, 0.96, tuck);
       thighRollL = -0.14;
       thighRollR = 0.14;
+    } else if (this.shikoAnimTimer > 0) {
+      if (this.shikoAnimTimer > 0.34) {
+        thighPitchL = -0.22;
+        shinBendL = 0.32;
+        thighRollL = -0.14;
+        thighPitchR = -0.92;
+        shinBendR = 0.42;
+        thighRollR = 0.88;
+      } else {
+        thighPitchL = -0.52;
+        thighPitchR = -0.52;
+        thighRollL = -0.28;
+        thighRollR = 0.28;
+        shinBendL = 0.76;
+        shinBendR = 0.76;
+      }
+    } else if (this.isGuarding) {
+      thighPitchL = -0.34;
+      thighPitchR = -0.34;
+      thighRollL = -0.22;
+      thighRollR = 0.22;
+      shinBendL = 0.56;
+      shinBendR = 0.56;
     } else if (this.dashActiveTimer > 0) {
       thighPitchL = -0.44;
       thighPitchR = 0.38;
@@ -3036,6 +3488,9 @@ export class RagdollFighter {
     if (!this.alive) return 'KO';
     if (this.stunTimer > 0) return 'PUSING!';
     if (this.isBeingCarried || this.isBeingGrabbed) return 'TERTANGKAP';
+    if (this.shikoAnimTimer > 0) return 'GEMPA!';
+    if (this.parrySuccessTimer > 0) return 'PARRY!';
+    if (this.isGuarding) return 'TANGKIS';
     if (this.staggerTimer > 0) return 'OLENG!';
     if (this.diveActiveTimer > 0) return 'TERJANG!';
     if (this.throwAnimTimer > 0) return 'LEMPAR!';
@@ -3060,14 +3515,7 @@ export class RagdollFighter {
   }
 
   public dispose(): void {
-    this.scene.remove(
-      this.rootGroup,
-      this.dizzyGroup,
-      this.fistGlowL,
-      this.fistGlowR,
-      this.chargeRing,
-      this.blobShadow,
-    );
+    this.scene.remove(this.rootGroup, this.dizzyGroup, this.fistGlowL, this.fistGlowR);
     if (this.throwAimArrow) {
       this.scene.remove(this.throwAimArrow);
     }

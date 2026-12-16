@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { InputState } from '../types';
+import type { DifficultyKey, InputState } from '../types';
 import type { Arena } from './Arena';
 import type { RagdollFighter } from './RagdollFighter';
 
@@ -10,6 +10,8 @@ interface BotMemory {
   isChargingPunch: boolean;
   punchCooldown: number;
   grabCooldown: number;
+  guardTimer: number;
+  guardCooldown: number;
   carryTime: number;
   wiggleClock: number;
   strafeSign: number;
@@ -32,11 +34,13 @@ export class BotAI {
         isChargingPunch: false,
         punchCooldown: 0.35 + Math.random() * 0.35,
         grabCooldown: 0,
+        guardTimer: 0,
+        guardCooldown: 0,
         carryTime: 0,
         wiggleClock: 0,
         strafeSign: Math.random() < 0.5 ? -1 : 1,
         strafeClock: 1.5 + Math.random() * 2,
-        openingDelay: 0.45 + Math.random() * 0.28,
+        openingDelay: 0.35 + Math.random() * 0.25,
       };
       this.memory.set(id, m);
     }
@@ -52,6 +56,7 @@ export class BotAI {
     allFighters: RagdollFighter[],
     arena: Arena,
     dt: number,
+    difficulty: DifficultyKey = 'seru',
   ): InputState {
     const out: InputState = {
       moveX: 0,
@@ -62,13 +67,17 @@ export class BotAI {
       throwPressed: false,
       dashHeld: false,
       jumpJustPressed: false,
+      guardHeld: false,
+      guardJustPressed: false,
+      ultimatePressed: false,
       wiggleTap: false,
     };
 
     if (!bot.alive) return out;
     const mem = this.getMem(bot.config.id);
 
-    // Brief dramatic Tachiai opening beat at round start before charging in
+    const diffMult = difficulty === 'ganas' ? 1.38 : difficulty === 'santai' ? 0.65 : 1.0;
+
     if (mem.openingDelay > 0) {
       mem.openingDelay -= dt;
       return out;
@@ -76,6 +85,7 @@ export class BotAI {
 
     if (mem.grabCooldown > 0) mem.grabCooldown -= dt;
     if (mem.punchCooldown > 0) mem.punchCooldown -= dt;
+    if (mem.guardCooldown > 0) mem.guardCooldown -= dt;
     mem.strafeClock -= dt;
     if (mem.strafeClock <= 0) {
       mem.strafeClock = 1.4 + Math.random() * 2.0;
@@ -86,10 +96,11 @@ export class BotAI {
     if (bot.stunTimer > 0 || bot.isBeingCarried || bot.isBeingGrabbed) {
       mem.isChargingDash = false;
       mem.isChargingPunch = false;
+      mem.guardTimer = 0;
       mem.carryTime = 0;
       mem.wiggleClock += dt;
-      // Clumsy panicked wiggle (slower so players can enjoy hauling & throwing a bot!)
-      if (mem.wiggleClock >= 0.36) {
+      const wiggleRate = difficulty === 'ganas' ? 0.24 : difficulty === 'santai' ? 0.52 : 0.36;
+      if (mem.wiggleClock >= wiggleRate) {
         mem.wiggleClock = 0;
         out.wiggleTap = true;
       }
@@ -99,7 +110,14 @@ export class BotAI {
     const pos = bot.pelvis.translation();
     const tileState = arena.getTileStateAt(pos.x, pos.z);
 
-    // 1. ALREADY HUGGING OR CARRYING AN OPPONENT -> Waddle toward nearest OPEN rooftop drop-off & THROW!
+    // Hold active guard briefly if guarding an incoming heavy strike
+    if (mem.guardTimer > 0) {
+      mem.guardTimer -= dt;
+      out.guardHeld = true;
+      return out;
+    }
+
+    // 1. ALREADY HUGGING OR CARRYING -> Waddle toward nearest OPEN rooftop drop-off & THROW!
     if (bot.grabMode === 'hug' || bot.grabMode === 'carry') {
       mem.carryTime += dt;
       out.grabHeld = true;
@@ -122,14 +140,14 @@ export class BotAI {
 
       if (readyToThrow) {
         out.throwPressed = true;
-        mem.grabCooldown = 3.4;
+        mem.grabCooldown = 3.4 / diffMult;
         mem.carryTime = 0;
       }
       return out;
     }
     mem.carryTime = 0;
 
-    // 2. Step back inside smartly if getting close to an open rooftop drop-off edge (prevents accidental self-KO!)
+    // 2. Step back inside smartly if getting close to an open rooftop drop-off edge!
     if (tileState !== 'intact' || arena.isNearDropEdge(pos.x, pos.z, 2.35)) {
       arena.getSafeCenterTarget(pos.x, pos.z, this.safeTarget);
       const dx = this.safeTarget.x - pos.x;
@@ -137,7 +155,6 @@ export class BotAI {
       const len = Math.hypot(dx, dz) || 1;
       out.moveX = dx / len;
       out.moveZ = dz / len;
-      // Clutch jump back toward safety if right on the lip!
       if (arena.isNearDropEdge(pos.x, pos.z, 1.15) && bot.grounded) {
         out.jumpJustPressed = true;
       }
@@ -146,7 +163,44 @@ export class BotAI {
       return out;
     }
 
-    // 3. Pick best alive opponent (prioritize dizzy Sumos or opponents close to open drop edges!)
+    // 3. Unleash Yokozuna SHIKO STOMP Ultimate when Rage 100% & rival is nearby!
+    if (bot.rageMeter >= 1.0 && bot.grounded) {
+      let nearbyEnemies = 0;
+      for (const other of allFighters) {
+        if (other === bot || !other.alive) continue;
+        const op = other.pelvis.translation();
+        if (Math.hypot(op.x - pos.x, op.z - pos.z) < 4.5) nearbyEnemies++;
+      }
+      if (nearbyEnemies > 0 && Math.random() < dt * (1.8 * diffMult)) {
+        out.ultimatePressed = true;
+        return out;
+      }
+    }
+
+    // 4. Race to grab nearby glowing Power-Ups on the rooftop!
+    const powerUps = arena.getActivePowerUps();
+    if (powerUps.length > 0 && !mem.isChargingDash && !mem.isChargingPunch) {
+      let bestPu = null;
+      let bestPuDist = difficulty === 'santai' ? 4.2 : 6.8;
+      for (const pu of powerUps) {
+        if (pu.age < 0.5) continue;
+        const d = Math.hypot(pu.x - pos.x, pu.z - pos.z);
+        if (d < bestPuDist) {
+          bestPuDist = d;
+          bestPu = pu;
+        }
+      }
+      if (bestPu) {
+        const dx = bestPu.x - pos.x;
+        const dz = bestPu.z - pos.z;
+        const len = Math.hypot(dx, dz) || 1;
+        out.moveX = dx / len;
+        out.moveZ = dz / len;
+        return out;
+      }
+    }
+
+    // 5. Pick best alive opponent
     let target: RagdollFighter | null = null;
     let bestScore = Infinity;
     const style = bot.config.aiStyle ?? 'brawler';
@@ -173,7 +227,30 @@ export class BotAI {
     const nx = dx / dist;
     const nz = dz / dist;
 
-    // 4. Finish charging a Heavy Slap if started
+    // 6. Reactive Sumo Guard / Parry if enemy is dashing or winding up a heavy haymaker right in front!
+    const enemyThreat =
+      dist < 2.9 &&
+      (target.dashActiveTimer > 0 ||
+        (target.punchPhase === 'windup' && target.punchIsHeavy) ||
+        target.punchPhase === 'strike');
+    if (
+      enemyThreat &&
+      mem.guardCooldown <= 0 &&
+      !mem.isChargingDash &&
+      !mem.isChargingPunch &&
+      bot.grounded
+    ) {
+      const guardProb = difficulty === 'ganas' ? 2.6 : difficulty === 'santai' ? 0.35 : 1.1;
+      if (Math.random() < dt * guardProb) {
+        out.guardJustPressed = true;
+        out.guardHeld = true;
+        mem.guardTimer = 0.32 + Math.random() * 0.22;
+        mem.guardCooldown = difficulty === 'ganas' ? 1.8 : 3.2;
+        return out;
+      }
+    }
+
+    // 7. Finish charging a Heavy Slap if started
     if (mem.isChargingPunch) {
       out.moveX = nx;
       out.moveZ = nz;
@@ -182,12 +259,12 @@ export class BotAI {
       } else {
         out.punchHeld = false;
         mem.isChargingPunch = false;
-        mem.punchCooldown = 0.95 + Math.random() * 0.65;
+        mem.punchCooldown = (0.95 + Math.random() * 0.65) / diffMult;
       }
       return out;
     }
 
-    // 5. Finish charging a Sumo Dash if started
+    // 8. Finish charging a Sumo Dash if started
     if (mem.isChargingDash) {
       out.moveX = nx;
       out.moveZ = nz;
@@ -200,7 +277,7 @@ export class BotAI {
       return out;
     }
 
-    // 6. SCOOP UP & HOIST a dizzy Sumo!
+    // 9. SCOOP UP & HOIST a dizzy Sumo!
     if (target.stunTimer > 0.25 && mem.grabCooldown <= 0 && dist < 4.2) {
       out.moveX = nx;
       out.moveZ = nz;
@@ -210,7 +287,7 @@ export class BotAI {
       return out;
     }
 
-    // 7. Movement with lively strafe (avoiding rear building cluster if pinched)
+    // 10. Movement with lively strafe
     const strafeWeight = style === 'opportunist' ? 0.5 : style === 'aggressive' ? 0.18 : 0.34;
     const sx = -nz * mem.strafeSign * strafeWeight;
     const sz = nx * mem.strafeSign * strafeWeight;
@@ -221,9 +298,9 @@ export class BotAI {
     const fwdZ = Math.cos(bot.facingYaw);
     const facingTarget = fwdX * nx + fwdZ * nz > 0.55;
 
-    // 8. Close-range combat: deliberate rhythmic slaps, heavy haymakers, or playful Sumo hugs!
+    // 11. Close-range combat: slaps, heavy haymakers, or hugs!
     if (dist < 1.85 && facingTarget) {
-      const hugChance = style === 'opportunist' ? 1.15 : 0.55;
+      const hugChance = (style === 'opportunist' ? 1.15 : 0.55) * diffMult;
       if (mem.grabCooldown <= 0 && Math.random() < dt * hugChance) {
         out.grabHeld = true;
         return out;
@@ -239,14 +316,14 @@ export class BotAI {
         } else {
           out.punchJustPressed = true;
           out.punchHeld = false;
-          mem.punchCooldown = 0.65 + Math.random() * 0.45;
+          mem.punchCooldown = (0.58 + Math.random() * 0.42) / diffMult;
         }
         return out;
       }
     }
 
-    // 9. Mid-range Sumo Tachiai Dash or playful Jump-Dive attack (only when safe from self-ring-out!)
-    const dashChance = style === 'aggressive' ? 0.55 : 0.28;
+    // 12. Mid-range Sumo Tachiai Dash or Jump-Dive attack
+    const dashChance = (style === 'aggressive' ? 0.55 : 0.28) * diffMult;
     const targetSafeFromEdge = !arena.isNearDropEdge(tp.x + nx * 2.8, tp.z + nz * 2.8, 1.9);
     if (
       targetSafeFromEdge &&
@@ -258,7 +335,7 @@ export class BotAI {
       if (Math.random() < dt * dashChance) {
         mem.isChargingDash = true;
         out.dashHeld = true;
-      } else if (style !== 'brawler' && bot.grounded && Math.random() < dt * 0.22) {
+      } else if (style !== 'brawler' && bot.grounded && Math.random() < dt * 0.22 * diffMult) {
         out.jumpJustPressed = true;
       }
     }

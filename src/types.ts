@@ -1,4 +1,60 @@
 export type FloppinessKey = 'kenyal' | 'lemas' | 'karet';
+export type GameMode = 'tournament' | 'survival' | 'duel';
+export type DifficultyKey = 'santai' | 'seru' | 'ganas';
+export type PowerUpType = 'giant' | 'spicy' | 'rage' | 'iron';
+export type PlayerColorKey = 'red' | 'blue' | 'gold' | 'purple' | 'emerald';
+
+export interface PlayerColorOption {
+  key: PlayerColorKey;
+  label: string;
+  color: number;
+  mawashiColor: number;
+  cssColor: string;
+  badgeEmoji: string;
+}
+
+export const PLAYER_COLOR_OPTIONS: PlayerColorOption[] = [
+  {
+    key: 'red',
+    label: 'Merah',
+    color: 0xd9383a,
+    mawashiColor: 0xa81f28,
+    cssColor: '#dc2626',
+    badgeEmoji: '🔴',
+  },
+  {
+    key: 'blue',
+    label: 'Biru',
+    color: 0x2563eb,
+    mawashiColor: 0x1b4d96,
+    cssColor: '#2563eb',
+    badgeEmoji: '🔵',
+  },
+  {
+    key: 'gold',
+    label: 'Emas',
+    color: 0xd97706,
+    mawashiColor: 0xc97b12,
+    cssColor: '#d97706',
+    badgeEmoji: '🟡',
+  },
+  {
+    key: 'purple',
+    label: 'Ungu',
+    color: 0x9333ea,
+    mawashiColor: 0x6b21a8,
+    cssColor: '#9333ea',
+    badgeEmoji: '🟣',
+  },
+  {
+    key: 'emerald',
+    label: 'Hijau',
+    color: 0x16a34a,
+    mawashiColor: 0x166534,
+    cssColor: '#16a34a',
+    badgeEmoji: '🟢',
+  },
+];
 
 export interface FloppinessConfig {
   label: string;
@@ -89,6 +145,9 @@ export interface InputState {
   throwPressed: boolean;
   dashHeld: boolean;
   jumpJustPressed: boolean;
+  guardHeld: boolean;
+  guardJustPressed: boolean;
+  ultimatePressed: boolean;
   wiggleTap: boolean;
 }
 
@@ -101,6 +160,9 @@ export type FighterStatusText =
   | 'DASH!'
   | 'LOMPAT!'
   | 'TERJANG!'
+  | 'TANGKIS'
+  | 'PARRY!'
+  | 'GEMPA!'
   | 'PELUK'
   | 'ANGKAT!'
   | 'LEMPAR!'
@@ -109,32 +171,71 @@ export type FighterStatusText =
   | 'PUSING!'
   | 'KO';
 
+export interface HitPopupEvent {
+  text: string;
+  subtext?: string;
+  screenX: number;
+  screenY: number;
+  color: string;
+  scale?: number;
+  isCrit?: boolean;
+}
+
 export interface FighterHudSnapshot {
   id: number;
   name: string;
+  roleLabel: string;
   badgeEmoji: string;
   cssColor: string;
   isPlayer: boolean;
   alive: boolean;
   wins: number;
+  kos: number;
   stunRatio: number;
   chargeRatio: number;
   koMeterRatio: number;
+  rageRatio: number;
+  activeBuff: PowerUpType | null;
+  buffRatio: number;
+  hitFlashing: boolean;
   grabMode: GrabMode;
   status: FighterStatusText;
+}
+
+export interface RoundSummaryStats {
+  playerKos: number;
+  maxCombo: number;
+  parries: number;
+  isMatchOver: boolean;
 }
 
 export interface RoundHudSnapshot {
   timeRemaining: number;
   suddenDeath: boolean;
   roundNumber: number;
-  phase: 'title' | 'playing' | 'roundOver';
+  phase: 'title' | 'countdown' | 'playing' | 'paused' | 'roundOver' | 'matchOver';
+  countdownText: string | null;
+  gameMode: GameMode;
+  difficulty: DifficultyKey;
+  targetWins: number;
   winnerName: string | null;
   winnerColor: string | null;
   winnerIsPlayer: boolean;
   playerGrabMode: GrabMode;
   playerStunned: boolean;
   playerNearEdge: boolean;
+  playerGuarding: boolean;
+  playerChargeRatio: number;
+  playerRageRatio: number;
+  playerRageReady: boolean;
+  playerCombo: number;
+  playerKoStreak: number;
+  bestKoStreak: number;
+  playerActiveBuff: PowerUpType | null;
+  playerBuffRatio: number;
+  playerHitVignette: number;
   eventFeed: string | null;
+  chaosEventText: string | null;
+  roundStats: RoundSummaryStats;
   fighters: FighterHudSnapshot[];
 }
